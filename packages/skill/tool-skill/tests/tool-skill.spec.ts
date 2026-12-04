@@ -7,6 +7,10 @@ import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { Context } from '@deepseek-ai/cordis'
+import Loader from '@deepseek-ai/cordis-plugin-loader'
+import * as Include from '@deepseek-ai/cordis-plugin-include'
+import { pathToFileURL } from 'node:url'
+import { profileComposition } from '../../../settings/settings/tests/profile-composition.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { createUserMessage, type ToolCallId, type Message } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed, MessageSource } from '@deepseek-ai/dsh-llm'
@@ -1128,6 +1132,44 @@ describe('user-explicit invocation injection', () => {
     const ctx = await setup(home)
     return { ctx, agent: agentForCwd(home) }
   }
+
+  it('loads explicit Skill instructions through a Loader profile without exposing a model tool or catalog', async () => {
+    const home = await tempDir('explicit-only-profile')
+    await writeSkill(join(home, '.dsh/skills'), 'only-default', 'One fixed Skill', 'Fix the single file.')
+    const ctx = new Context()
+    try {
+      provideWorkingDirectoryFixture(ctx, home)
+      ctx.baseUrl = pathToFileURL(home).href + '/'
+      await ctx.plugin(Loader)
+      ctx.loader.builtins.include = Include
+      const modules = new Map<string, unknown>([
+        ['@deepseek-ai/dsh-session-projection', SessionProjectionRegistry], ['@deepseek-ai/dsh-system-prompt', SystemPrompt],
+        ['@deepseek-ai/dsh-tools', ToolRuntime], ['@deepseek-ai/dsh-tool-registry-native', NativeToolRegistry],
+        ['@deepseek-ai/dsh-agent', AgentRegistry], ['@deepseek-ai/dsh-skill', SkillRegistry],
+        ['@deepseek-ai/dsh-skill-filesystem', SkillFileSystem], ['@deepseek-ai/dsh-tool-skill', toolSkill],
+      ])
+      const unavailable = (): never => { throw new Error('unused source module operation') }
+      ctx.loader.internal = { version: 'v2', loadCache: new Map(),
+        import: async (name) => { if (!modules.has(name)) throw new Error('unmapped source module'); return modules.get(name) },
+        register: unavailable, getOrCreateModuleJob: unavailable, resolveSync: unavailable, load: unavailable,
+      }
+      for (const name of modules.keys()) {
+        const directory = join(home, 'node_modules', name)
+        await mkdir(directory, { recursive: true })
+        await writeFile(join(directory, 'package.json'), JSON.stringify({ name, version: '0.2.3-alpha.3', type: 'module' }))
+      }
+      const rows = [...modules.keys()].map(name => ({ name, config: name === '@deepseek-ai/dsh-tool-skill' ? { exposeTool: false }
+        : name === '@deepseek-ai/dsh-skill-filesystem' ? { dshHome: join(home, '.dsh'), agentsHome: join(home, '.agents'), watch: false } : {} }))
+      await writeFile(join(home, 'cordis.yml'), JSON.stringify(rows))
+      await profileComposition(ctx, home, join(home, 'cordis.yml'))
+      expect(ctx.tools.getAll()).toEqual([])
+      const decision = await proposeStep(ctx, agentForCwd(home), [gesture('/only-default')])
+      if (decision.kind !== 'enter') throw new Error('expected explicit Skill injection')
+      expect(decision.messages.filter(message => message.source.kind === 'skill-catalog')).toEqual([])
+      expect(decision.messages.at(-1)?.source).toMatchObject({ kind: 'skill-invocation', name: 'only-default' })
+      expect(JSON.stringify(decision.messages.at(-1))).toContain('Fix the single file.')
+    } finally { await ctx.fiber.dispose() }
+  })
 
   it('omits excluded names from user invocations and the session catalog', async () => {
     const home = await tempDir('excluded-skills')

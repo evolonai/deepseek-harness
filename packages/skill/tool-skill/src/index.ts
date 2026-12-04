@@ -63,6 +63,8 @@ function catalogSourceEntries(
 
 /** Model-facing skill catalog configuration. */
 export interface Config {
+  /** Register the model-facing tool and catalog; false retains only explicit user invocations. */
+  exposeTool?: boolean
   /** Maximum normalized description length rendered in the session catalog; minimum 3. */
   catalogDescriptionMaxLength?: number
   /** Exact skill names omitted from this tool's catalog, named loads and user invocations. */
@@ -71,6 +73,7 @@ export interface Config {
 
 /** Validate and default the model-facing skill catalog configuration. */
 export const Config: z<Config> = z.object({
+  exposeTool: z.boolean().default(true),
   catalogDescriptionMaxLength: z.number().default(DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH),
   excludedSkills: z.array(z.string()).default([]),
 })
@@ -171,7 +174,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       return { card: 'generic', title: `Load skill ${args.name}`, kind: 'read', rawInput: args.name }
     },
   })
-  ctx.tools.register(skillTool)
+  if (config.exposeTool !== false) ctx.tools.register(skillTool)
 
   // User-explicit skill invocation: a claimed user message whose first line
   // starts with `/<name>` naming a user-invocable skill is a deterministic
@@ -215,6 +218,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (injections.length === 0) return decision
     return { ...decision, messages: [...decision.messages, ...injections] }
   })
+
+  if (config.exposeTool === false) return
 
   // Register after the tool so reverse teardown removes guidance first. The listener shares the
   // tool's registration scope: every Agent under it receives the catalog, including one whose

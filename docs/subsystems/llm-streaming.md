@@ -997,6 +997,8 @@ declare abstract class LlmAdapter {
 
 `ContentBlockType` (the key set the `index`-correlated blocks carry) derives from [`ContentBlockMap`](#content-blocks-and-messages) above.
 
+The DeepSeek adapter also accepts an optional private `taskPolicy` reference for controller-registered execution budgets. It reserves each final HTTP body, output cap and attempt before fetch, while raw provider usage remains separate and may be unknown. See [execution budgets](../../packages/llm/llm-deepseek/README.md#task-policy); this does not supply tool isolation or change unconfigured routes.
+
 <!-- BEGIN GENERATED cordis-surface (gen-cordis-catalog.ts) — do not edit between markers -->
 
 <a id="cordis-surface"></a>

@@ -47,3 +47,6 @@ export { ModelListingCache } from './listing-cache.ts'
 export type { ListingCacheDependencies, ListingView } from './listing-cache.ts'
 export { refuseListedModel, resolveListedCatalog } from './listed-catalog.ts'
 export type { CatalogRefusal, ListedCatalog, ListedCatalogInput, ModelOverride } from './listed-catalog.ts'
+
+export { initializeTaskBudget, registerTaskPolicy } from './task-policy.ts'
+export type { TaskPolicyReference } from './types.ts'

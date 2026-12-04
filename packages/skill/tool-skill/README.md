@@ -35,7 +35,7 @@ Use it when agents should discover and load skills during a session. Skip it whe
 
 ### Mount and configure
 
-Load the plugin together with the skill registry and at least one provider. The only configuration caps the normalized description length rendered in the catalog.
+Load the plugin together with the skill registry and at least one provider. Configuration controls catalog descriptions, exclusions and whether the model-facing tool is exposed.
 
 ```yaml
 - name: '@deepseek-ai/dsh-skill'
@@ -45,6 +45,7 @@ Load the plugin together with the skill registry and at least one provider. The 
 
 | Field | Default | Meaning |
 |---|---|---|
+| `exposeTool` | `true` | False omits the model-facing tool/catalog while retaining native explicit user `/name` injection |
 | `catalogDescriptionMaxLength` | `500` | Maximum normalized description length rendered in the session catalog; minimum 3 |
 | `excludedSkills` | `[]` | Exact skill names this tool omits from the session catalog, named loads and user `/name` invocations |
 

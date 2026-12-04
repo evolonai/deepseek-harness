@@ -5,12 +5,13 @@ import type { GenerateOptions, ImageAttachmentAccessResolver, PreparedAdapterCal
 import type { DeepSeekLlmApiExtensionRequest, DeepSeekLlmApiJson } from '@deepseek-ai/dsh-deepseek-llm-api-extensions'
 import { idleWatchdog, timeoutOf } from '@deepseek-ai/dsh-timeout'
 import { modelInfo } from './model-info.ts'
-import type { DeepSeekAdapterOptions, DeepSeekConnectionOptions as Connection } from './types.ts'
+import type { DeepSeekAdapterOptions, DeepSeekConnectionOptions as Connection, TaskUsageObservation } from './types.ts'
 import { DeepSeekFileStore } from './file-store.ts'
 import { MESSAGES_FILES_BETA, MESSAGES_TOOL_CHANGES_BETA, messagesApiRoot } from './messages-api.ts'
 import { FileResolutionFailure, RequestFiles } from './request-files.ts'
 import { prepareRequestExtensions } from './request-extensions.ts'
 import { imagePricing, inlineImages, prepareFileIds, prepareImages } from './images.ts'
+import { reserveTaskAttempt, finishTaskAttempt, observeTaskUsage, TaskPolicyError } from './task-policy.ts'
 import { serialize } from './serialize.ts'
 import { parseSse } from './sse.ts'
 import { translate } from './translate.ts'
@@ -81,7 +82,7 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
     } catch (error) {
       if (timeoutOf(watchdog.signal, 'MESSAGES_IDLE') !== undefined) throw new LlmError('DeepSeek Messages stream idle timeout', 'TIMEOUT', { cause: error })
       if (options.signal?.aborted) throw new LlmError('DeepSeek Messages request aborted', 'ABORTED', { cause: error })
-      if (error instanceof LlmError) throw error
+      if (error instanceof LlmError || error instanceof TaskPolicyError) throw error
       throw new LlmError('DeepSeek Messages transport failed', 'TRANSPORT', { cause: error })
     } finally {
       consumer.abort()
@@ -97,6 +98,9 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
     options: GenerateOptions<string>, connection: C, signal: AbortSignal, activity: () => void,
   ): AsyncGenerator<StreamChunk> {
     signal.throwIfAborted()
+    if (connection.taskPolicy !== undefined && options.messages.some(message => message.content.some(part => part.type === 'image'))) {
+      throw new TaskPolicyError('Task policy permits text-only Messages')
+    }
     const { messages, versions } = await prepareImages(
       options.messages, connection, options.model, this.dependencies.resolveAttachments?.(), this.imageAccess, signal,
     )
@@ -147,36 +151,47 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
             ? [MESSAGES_TOOL_CHANGES_BETA]
             : [],
         ]
-        const response = await fetch(`${messagesApiRoot(connection.baseURL)}/messages`, {
-          method: 'POST', signal: live, body: extensions.payload, redirect: 'error',
-          headers: {
-            ...attributionHeaders(),
-            'content-type': 'application/json', 'accept': 'text/event-stream',
-            'anthropic-version': '2023-06-01',
-            ...betas.length === 0 ? {} : { 'anthropic-beta': betas.join(',') },
-            'x-deepseek-harness-user-id': this.dependencies.resolveUserId(),
-            ...options.sessionId === undefined ? {} : { 'x-deepseek-harness-session-id': String(options.sessionId) },
-            ...this.dependencies.resolveHeaders?.(requestIdentity),
-            ...auth.headers,
-            ...requestIdentity.purpose === 'compaction' ? { 'x-deepseek-harness-compact': '1' } : {},
-          },
-        })
-        if (!response.ok) {
-          const text = await response.text()
-          let raw: unknown
-          try { raw = JSON.parse(text) } catch (_nonJsonGatewayError) {
-            // HTTP status is authoritative when a gateway does not return JSON.
+        const endpoint = `${messagesApiRoot(connection.baseURL)}/messages`
+        const attempt = reserveTaskAttempt(connection.taskPolicy, endpoint, extensions.payload, requestIdentity.sessionId)
+        const observation: TaskUsageObservation = { httpStatus: null, streamStopped: false, finalOutputUsage: false,
+          usage: { inputTokens: null, outputTokens: null, cacheReadTokens: null, cacheWriteTokens: null } }
+        try {
+          live.throwIfAborted()
+          const response = await fetch(endpoint, {
+            method: 'POST', signal: live, body: extensions.payload, redirect: 'error',
+            headers: {
+              ...attributionHeaders(),
+              'content-type': 'application/json', 'accept': 'text/event-stream',
+              'anthropic-version': '2023-06-01',
+              ...betas.length === 0 ? {} : { 'anthropic-beta': betas.join(',') },
+              'x-deepseek-harness-user-id': this.dependencies.resolveUserId(),
+              ...options.sessionId === undefined ? {} : { 'x-deepseek-harness-session-id': String(options.sessionId) },
+              ...this.dependencies.resolveHeaders?.(requestIdentity),
+              ...auth.headers,
+              ...requestIdentity.purpose === 'compaction' ? { 'x-deepseek-harness-compact': '1' } : {},
+            },
+          })
+          observation.httpStatus = response.status
+          if (!response.ok) {
+            const text = await response.text()
+            let raw: unknown
+            try { raw = JSON.parse(text) } catch (_nonJsonGatewayError) {
+              // HTTP status is authoritative when a gateway does not return JSON.
+            }
+            const detail = providerErrorDetail(raw)
+            if (await files.retry(detail)) continue
+            const failure = providerError(raw, response.status, response.headers)
+            const message = files.errorMessage(response.status, failure.message, detail)
+            throw LlmError.fromFailure({ ...failure.failure, message }, { cause: new Error(text) })
           }
-          const detail = providerErrorDetail(raw)
-          if (await files.retry(detail)) continue
-          const failure = providerError(raw, response.status, response.headers)
-          const message = files.errorMessage(response.status, failure.message, detail)
-          throw LlmError.fromFailure({ ...failure.failure, message }, { cause: new Error(text) })
+          await extensions.accept()
+          if (response.body === null) throw new LlmError('DeepSeek Messages returned no response body', 'EMPTY_RESPONSE')
+          const events = parseSse(response.body, activity)
+          yield* translate(connection.taskPolicy === undefined ? events : observeTaskUsage(events, observation), options.model)
+          return
+        } finally {
+          finishTaskAttempt(connection.taskPolicy, attempt, observation)
         }
-        await extensions.accept()
-        if (response.body === null) throw new LlmError('DeepSeek Messages returned no response body', 'EMPTY_RESPONSE')
-        yield* translate(parseSse(response.body, activity), options.model)
-        return
       }
     } catch (error) {
       if (auth.onRequestError !== undefined) {

@@ -87,6 +87,17 @@ kind: "package-reference"
 
 Messages 以内容块发送文本、思考、工具调用和工具结果，以 `output_config.effort` 发送推理强度，并以 Files 引用或内联 base64 发送图片。声明 `systemPromptUpdate: in-history` 的模型保留初始顶层 system，在对应 user/tool-result 轮次之后发送新的 system 增量；未声明能力时，将所有存活系统消息拼接为顶层 system。回放元数据保留模型与思考签名。无效的回放元数据产生警告并省略签名，不丢弃文本或工具历史。 模型条目可声明 `toolUpdate: addition-only` 或 `in-history`；默认 `deepseek-flash` 条目声明 `addition-only`。投影后的 developer 工具更新转换为 system 角色的 `tool_addition` 和 `tool_removal` 块，引用已声明名称，延迟声明携带 `defer_loading`。包含这些块的请求发送 `mid-conversation-tool-changes-2026-07-01` beta 请求头。 Messages 会省略 assistant 的空文本块，并跳过转换后没有内容的 assistant 消息，包括其他协议保存的历史。已存储的 Session 内容保持原样。 系统文本块分别去除首尾空白并忽略空块；适配器将它们以空行分隔，生成提供方的 system 字符串。
 
+<a id="task-policy"></a>
+### 可选执行预算
+
+观测记录逐次保存预留请求的 HTTP 状态、stream-stop 标记和实际收到的 provider usage 字段；缺失计数与费用保留 null，partial 流不冒充完整用量。这些观测不会退还保守预留。
+
+`taskPolicy: { file, sha256 }` 选择固定的私密 Task 策略；省略时保留上游不受此策略限制的行为。Task 策略引用唯一不可变 execution-budget 文件及摘要。可信控制器仅调用一次 `initializeTaskBudget(budgetReference)`，再在每个 Task 启动前调用 `registerTaskPolicy(taskReference)`。新阶段或研究者版本向同一执行组登记新 Task，不重置既有预留；同一 Task id 不可改绑策略。
+
+组预算声明执行 id、私密状态目录、精确 Messages endpoint/model/high、请求次数、累计输出 token 预留及单次/累计序列化请求体字节上限。Task 声明研究者身份摘要、过期时间、次数、单次 `max_tokens` 上限和允许工具名。每次实际 Messages fetch（含重新发起和 compaction）先校验最终发送体，再 fsync 请求次数、请求体字节及输出预留；失败、取消、中断均不退款。启用时在图片准备前拒绝图片。字节不是输入 token 数；输出按 `max_tokens` 保守预留，不是已观测 usage 或费用。
+
+私密 `reservations.jsonl` 为追加日志；成功发送不能早于持久预留。策略丢失/变化、未登记 Task、Session 替换、预算过期、日志损坏/partial、总量不一致或已存在锁都在 fetch 前以 `TASK_POLICY` 拒绝。崩溃遗留锁仅可由可信对账处理，不丢弃预留。控制器须保留组引用/状态并归档日志，对照此前证据拒绝旧状态回滚，不得重建执行组绕过消耗。本功能不提供 OS 隔离；工具不得访问策略、状态、凭据和控制文件。计数仅含 body 摘要/字节及限额，不含 body 或凭据；本地 hash 不能认证操作员损坏或主动回滚的私密状态。
+
 <a id="account-credentials"></a>
 ### 账号凭据
 

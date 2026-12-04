@@ -10,6 +10,14 @@ import type {
 } from '@deepseek-ai/dsh-deepseek-llm-api-extensions'
 import type { DeepSeekFileStore, DeepSeekFilePolicy } from './file-store.ts'
 
+/** Private opt-in policy reference; tool execution must not access these paths. */
+export interface TaskPolicyReference {
+  /** Absolute operator-owned Task policy JSON path. */
+  file: string
+  /** SHA256 of the exact policy file bytes. */
+  sha256: string
+}
+
 /** One optional model entry advertised by the direct-fetch adapter. */
 export interface DeepSeekCatalogModel {
   /** Wire model id accepted by the configured endpoint. */
@@ -56,6 +64,8 @@ export interface DeepSeekCatalogModel {
 export interface DeepSeekConnectionOptions {
   /** Messages API root; custom paths remain unchanged. */
   baseURL: string
+  /** Optional fixed Task policy; absence retains unrestricted upstream sending. */
+  taskPolicy?: TaskPolicyReference
   /** Request defaults applied to every call (thinking mode, effort). */
   defaults: RequestDefaults
   /** Default per-request output cap; explicit request values win. */
@@ -158,4 +168,16 @@ export interface DeepSeekAdapterOptions<Connection extends DeepSeekConnectionOpt
 export interface RequestDefaults {
   thinking?: 'enabled' | 'disabled' | undefined
   reasoningEffort?: 'off' | 'low' | 'high' | 'max' | undefined
+}
+
+/** Raw provider counters captured for one reserved HTTP attempt; absent values stay unknown. */
+export interface TaskUsageObservation {
+  /** Received response status, or null when unavailable. */
+  httpStatus: number | null
+  /** Whether the provider emitted message_stop. */
+  streamStopped: boolean
+  /** Whether a terminating message_delta supplied output_tokens. */
+  finalOutputUsage: boolean
+  /** Only counters actually supplied by the provider; absent values stay null. */
+  usage: { inputTokens: number | null; outputTokens: number | null; cacheReadTokens: number | null; cacheWriteTokens: number | null }
 }

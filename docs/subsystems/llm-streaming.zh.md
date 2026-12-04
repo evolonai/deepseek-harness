@@ -997,6 +997,8 @@ declare abstract class LlmAdapter {
 
 `ContentBlockType`（带 `index` 关联的块所携带的键集合）从上文的 [`ContentBlockMap`](#content-blocks-and-messages) 派生。
 
+DeepSeek 适配器还可接收私密 `taskPolicy` 引用，由控制器登记执行预算。每次 fetch 前预留最终 HTTP body 字节、输出上限和次数，原始 provider usage 独立记录且可未知。见[执行预算](../../packages/llm/llm-deepseek/README.zh.md#task-policy)；它不提供工具隔离，也不改变未配置的路由。
+
 <!-- BEGIN GENERATED cordis-surface (gen-cordis-catalog.ts) — do not edit between markers -->
 
 <a id="cordis-surface"></a>
