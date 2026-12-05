@@ -1,5 +1,6 @@
 /** Native Messages sends reserve durable group budgets before any fake fetch. */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import * as fs from 'node:fs'
 import { createHash } from 'node:crypto'
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -18,6 +19,11 @@ import type { TaskPolicyReference, TaskUsageObservation } from '../src/types.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { adapter, chunks, options, sse, textEvents, sourceModuleLoader } from './helpers.ts'
+
+vi.mock('node:fs',async (importOriginal)=>{
+  const actual=await importOriginal<typeof import('node:fs')>()
+  return { ...actual,fsyncSync:vi.fn(actual.fsyncSync) }
+})
 
 let root: string
 const endpoint = 'https://budget.deepseek.invalid/anthropic/v1/messages'
@@ -248,4 +254,37 @@ it('rejects a finite lineage with an unobserved reservation before initializing 
   const lineage={ ...budgetValue.lineage,journal:{ file:oldPath,sha256:createHash('sha256').update(readFileSync(oldPath)).digest('hex') } }
   const budget=fixed('pending.json',{ ...budgetValue,stateDirectory:join(root,'pending'),lineage })
   expect(()=>{ initializeTaskBudget(budget) }).toThrow('unobserved reservations')
+})
+
+it('recovers initialization durability only after parent fsync succeeds at every public journal entry',async()=>{
+  const { budget,task,budgetValue }=unlimitedSetup()
+  const state=budgetValue.stateDirectory
+  rmSync(state,{ recursive:true })
+  const parent=fs.statSync(root),realSync=(await vi.importActual<typeof import('node:fs')>('node:fs')).fsyncSync
+  let failParent=true
+  const synced:string[]=[]
+  const sync=vi.mocked(fs.fsyncSync).mockImplementation((fd)=>{
+    const stat=fs.fstatSync(fd)
+    const isParent=stat.dev===parent.dev&&stat.ino===parent.ino
+    const directory=fs.statSync(state)
+    synced.push(isParent?'parent':stat.dev===directory.dev&&stat.ino===directory.ino?'state':'file')
+    if(isParent&&failParent)throw new Error('synthetic parent durability failure')
+    realSync(fd)
+  })
+  try {
+    expect(()=>{ initializeTaskBudget(budget) }).toThrow('blocked')
+    const original=readFileSync(join(state,'reservations.jsonl'))
+    expect(()=>{ registerTaskPolicy(task) }).toThrow('blocked')
+    expect(()=>reserveTaskAttempt(task,endpoint,payload(),'new-session')).toThrow('blocked')
+    expect(readFileSync(join(state,'reservations.jsonl'))).toEqual(original)
+    failParent=false;synced.length=0;registerTaskPolicy(task)
+    expect(synced.slice(0,2)).toEqual(['state','parent'])
+    const registered=readFileSync(join(state,'reservations.jsonl'))
+    failParent=true
+    expect(()=>reserveTaskAttempt(task,endpoint,payload(),'new-session')).toThrow('blocked')
+    expect(readFileSync(join(state,'reservations.jsonl'))).toEqual(registered)
+    failParent=false;synced.length=0
+    expect(reserveTaskAttempt(task,endpoint,payload(),'new-session')).toBe(1)
+    expect(synced.slice(0,2)).toEqual(['state','parent'])
+  } finally {sync.mockImplementation(realSync)}
 })

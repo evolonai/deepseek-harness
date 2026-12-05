@@ -217,6 +217,9 @@ function journal<T>(reference: TaskPolicyReference, budget: Budget, action: (pat
   let locked = false
   try {
     mkdirSync(lock, { mode: 0o700 }); locked = true
+    // Also recover a prior initialization whose parent-directory sync failed.
+    syncDirectory(budget.stateDirectory)
+    syncDirectory(resolve(budget.stateDirectory, '..'))
     if (readdirSync(budget.stateDirectory).join(',') !== 'reservations.jsonl') fail('state inventory changed')
     const path = join(budget.stateDirectory, 'reservations.jsonl')
     return action(path, history(path, reference, budget))
