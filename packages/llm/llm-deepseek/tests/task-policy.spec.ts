@@ -166,3 +166,86 @@ it.each([false,true])('only labels raw usage complete with an explicit final out
   expect(rows().at(-1)).toMatchObject({ usageCompleteness:final?'complete':'partial',cost:null,
     usage:{ inputTokens:12,outputTokens:final?5:0,cacheReadTokens:0,cacheWriteTokens:0 } })
 })
+
+function unlimitedSetup() {
+  const old=setup({ maxAttempts:1,maxOutputTokens:2048,
+    maxBodyBytes:Buffer.byteLength(payload()),maxTotalBodyBytes:Buffer.byteLength(payload()) })
+  reserveTaskAttempt(old.task,endpoint,payload(),'old-session')
+  finishTaskAttempt(old.task,1,{ httpStatus:200,streamStopped:true,finalOutputUsage:true,
+    usage:{ inputTokens:1,outputTokens:1,cacheReadTokens:0,cacheWriteTokens:0 } })
+  const oldPath=join(root,'state/reservations.jsonl'),original=readFileSync(oldPath)
+  const lineage={ budget:old.budget,journal:{ file:oldPath,sha256:createHash('sha256').update(original).digest('hex') } }
+  const budgetValue={ schemaVersion:'dsh-execution-budget-v1',executionId:'unlimited.test',stateDirectory:join(root,'unlimited'),endpoint,model:'deepseek-flash',reasoningEffort:'high',budgetMode:'unlimited',maxAttempts:null,maxOutputTokens:null,maxBodyBytes:null,maxTotalBodyBytes:null,lineage }
+  const budget=fixed('unlimited-budget.json',budgetValue)
+  const taskValue={ ...old.taskValue,taskId:'unlimited-task',budget,budgetMode:'unlimited',maxAttempts:null,maxOutputTokensPerRequest:8192 }
+  const task=fixed('unlimited-task.json',taskValue)
+  initializeTaskBudget(budget);registerTaskPolicy(task)
+  return { budget,task,budgetValue,taskValue,oldPath,original }
+}
+it('explicit unlimited mode meters native sends beyond all old caps while retaining immutable finite lineage',async()=>{
+  const { task,oldPath,original }=unlimitedSetup()
+  const fetch=vi.fn(()=>Promise.resolve(new Response(sse(textEvents),{ headers:{ 'content-type':'text/event-stream' } })));vi.stubGlobal('fetch',fetch)
+  const llm=adapter({ baseURL:'https://budget.deepseek.invalid/anthropic',taskPolicy:task })
+  for(let i=0;i<2;i++)await chunks(llm.stream(options({ model:'deepseek-flash',reasoningEffort:brandString<ReasoningEffortId>('high'),maxTokens:8192,sessionId:brandString<SessionId>('new-session') })))
+  for(let i=0;i<51;i++)reserveTaskAttempt(task,endpoint,payload({ max_tokens:8192,system:'x'.repeat(131073) }),'new-session')
+  registerTaskPolicy(task)
+  const journal=readFileSync(join(root,'unlimited/reservations.jsonl'),'utf8').trim().split('\n').map(line=>JSON.parse(line) as Record<string,unknown>)
+  expect(journal.filter(row=>row.kind==='reserve')).toHaveLength(53)
+  expect(journal.filter(row=>row.kind==='observed')).toHaveLength(2)
+  expect(fetch).toHaveBeenCalledTimes(2);expect(readFileSync(oldPath)).toEqual(original)
+  expect(()=>reserveTaskAttempt(task,endpoint,payload(),'replacement')).toThrow('replacement Session')
+  expect(()=>reserveTaskAttempt(task,endpoint,payload({ max_tokens:8193 }),'new-session')).toThrow('output limit')
+})
+it('unlimited mode refuses changed or locked lineage and does not mutate the predecessor',()=>{
+  const { task,oldPath,original }=unlimitedSetup()
+  mkdirSync(join(root,'state.lock'));expect(()=>reserveTaskAttempt(task,endpoint,payload(),'new')).toThrow('lineage');rmSync(join(root,'state.lock'),{ recursive:true })
+  writeFileSync(oldPath,Buffer.concat([original,Buffer.from('\n')]))
+  expect(()=>reserveTaskAttempt(task,endpoint,payload(),'new')).toThrow('lineage journal changed')
+})
+it('unlimited mode retains expiry, tool and endpoint checks before network',()=>{
+  const { task,taskValue }=unlimitedSetup()
+  expect(()=>reserveTaskAttempt(task,endpoint+'changed',payload(),'new')).toThrow('endpoint')
+  expect(()=>reserveTaskAttempt(task,endpoint,payload({ tools:[{ name:'other' }] }),'new')).toThrow('tool inventory')
+  const expired=fixed('expired.json',{ ...taskValue,expiresAtUnixMs:1 })
+  expect(()=>reserveTaskAttempt(expired,endpoint,payload(),'new')).toThrow('expiry')
+})
+it('rejects ambiguous modes, finite/unlimited mixing and fake numeric unlimited limits',()=>{
+  const { budgetValue,taskValue }=unlimitedSetup()
+  for(const patch of [{ budgetMode:'other' },{ maxAttempts:999999 },{ maxBodyBytes:131072 },{ lineage:null }]) {
+    const budget=fixed('bad-budget.json',{ ...budgetValue,...patch,stateDirectory:join(root,'bad') })
+    expect(()=>{ initializeTaskBudget(budget) }).toThrow()
+  }
+  const finiteTask=fixed('finite-mixed.json',{ ...taskValue,budgetMode:undefined,maxAttempts:50 })
+  expect(()=>{ registerTaskPolicy(finiteTask) }).toThrow('modes differ')
+})
+
+it('loads explicit unlimited policy through the real Loader and keeps subsequent sends metered',async()=>{
+  const { task }=unlimitedSetup();vi.stubEnv('DSH_HOME',root);vi.stubEnv('DEEPSEEK_API_KEY','synthetic-key')
+  const fetch=vi.fn((_input?:unknown,_init?:RequestInit)=>Promise.resolve(new Response(sse(textEvents),{ headers:{ 'content-type':'text/event-stream' } })));vi.stubGlobal('fetch',fetch)
+  const ctx=new Context()
+  try {
+    ctx.baseUrl=pathToFileURL(root).href+'/'
+    await ctx.plugin(Loader);ctx.loader.builtins.include=Include
+    const modules=new Map<string,unknown>([['@deepseek-ai/dsh-llm',LlmRuntime],['@deepseek-ai/dsh-deepseek-auth',DeepSeekAuth],['@deepseek-ai/dsh-llm-deepseek-api-key',Messages]])
+    for(const name of modules.keys()) {const folder=join(root,'node_modules',name);mkdirSync(folder,{ recursive:true });writeFileSync(join(folder,'package.json'),JSON.stringify({ name,version:'0.2.3-alpha.3',type:'module' }))}
+    ctx.loader.internal=sourceModuleLoader(async (name)=>{if(!modules.has(name))throw new Error('unexpected test import');return modules.get(name)})
+    writeFileSync(join(root,'cordis.yml'),JSON.stringify([
+      { name:'@deepseek-ai/dsh-llm' }, { name:'@deepseek-ai/dsh-deepseek-auth' },
+      { name:'@deepseek-ai/dsh-llm-deepseek-api-key',config:{ baseURL:'https://budget.deepseek.invalid/anthropic',taskPolicy:task,models:[{ id:'deepseek-flash',inputModalities:['text'] }],maxTokens:2048,reasoningEffort:brandString<ReasoningEffortId>('high'),retryPolicy:{ mode:'normal',maxRetries:0 } } },
+    ]))
+    await profileComposition(ctx,root,join(root,'cordis.yml'))
+    const request=options({ model:'deepseek-flash',maxTokens:2048,reasoningEffort:brandString<ReasoningEffortId>('high'),sessionId:brandString<SessionId>('session') })
+    await chunks(ctx.llm.stream(request))
+    await chunks(ctx.llm.stream(request))
+    expect(fetch).toHaveBeenCalledTimes(2);expect(readFileSync(join(root,'unlimited/reservations.jsonl'),'utf8').split('\n').filter(line=>line.includes('\"kind\":\"reserve\"'))).toHaveLength(2)
+  } finally {await ctx.fiber.dispose()}
+})
+
+it('rejects a finite lineage with an unobserved reservation before initializing new state',()=>{
+  const { budgetValue,oldPath,original }=unlimitedSetup()
+  const lines=original.toString('utf8').trim().split('\n');lines.pop()
+  writeFileSync(oldPath,lines.join('\n')+'\n')
+  const lineage={ ...budgetValue.lineage,journal:{ file:oldPath,sha256:createHash('sha256').update(readFileSync(oldPath)).digest('hex') } }
+  const budget=fixed('pending.json',{ ...budgetValue,stateDirectory:join(root,'pending'),lineage })
+  expect(()=>{ initializeTaskBudget(budget) }).toThrow('unobserved reservations')
+})

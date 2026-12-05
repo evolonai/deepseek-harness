@@ -98,6 +98,8 @@ Messages 以内容块发送文本、思考、工具调用和工具结果，以 `
 
 私密 `reservations.jsonl` 为追加日志；成功发送不能早于持久预留。策略丢失/变化、未登记 Task、Session 替换、预算过期、日志损坏/partial、总量不一致或已存在锁都在 fetch 前以 `TASK_POLICY` 拒绝。崩溃遗留锁仅可由可信对账处理，不丢弃预留。控制器须保留组引用/状态并归档日志，对照此前证据拒绝旧状态回滚，不得重建执行组绕过消耗。本功能不提供 OS 隔离；工具不得访问策略、状态、凭据和控制文件。计数仅含 body 摘要/字节及限额，不含 body 或凭据；本地 hash 不能认证操作员损坏或主动回滚的私密状态。
 
+显式无限模式要求预算和 Task 同时声明 `budgetMode: unlimited`；预算的 `maxAttempts`、`maxOutputTokens`、`maxBodyBytes`、`maxTotalBodyBytes` 与 Task 的 `maxAttempts` 均为 null。正整数 `maxOutputTokensPerRequest` 是单次生成参数；期限、endpoint/model/high、工具与唯一 Session 绑定保持。预算必须带 `lineage: { budget: { file, sha256 }, journal: { file, sha256 } }`，引用原有限预算及其最终账本。初始化及每次操作核原摘要、完整历史与 observation、不同 execution/state 和原锁不存在。原记录留在旧组，新组逐次计量且显式关联旧历史，不退款、不覆盖，也不把新组序号冒累计总量。缺省仍是有限模式；模式混用、以数值代 null、未知字段均拒绝。旧 reader 不支持无限策略或登记；控制器负责原 writer 已停止和来源保留，摘要不认证生命周期。
+
 <a id="account-credentials"></a>
 ### 账号凭据
 

@@ -1,6 +1,6 @@
 /** Opt-in durable execution budgets, shared by separately registered Tasks. */
 import { createHash } from 'node:crypto'
-import { constants, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, rmdirSync, writeFileSync } from 'node:fs'
+import { constants, existsSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, rmdirSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
 import z from '@deepseek-ai/schemastery'
 import { HarnessError } from '@deepseek-ai/dsh-llm'
@@ -8,20 +8,46 @@ import type { TaskPolicyReference, TaskUsageObservation } from './types.ts'
 
 const positive = () => z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).required()
 const Reference = z.object({ file: z.string().required(), sha256: z.string().required() })
-const Task = z.object({
+const FiniteTask = z.object({
   schemaVersion: z.const('dsh-task-policy-v1').required(), taskId: z.string().required(),
   identitySha256: z.string().required(), budget: Reference.required(), maxAttempts: positive(),
   maxOutputTokensPerRequest: positive(), expiresAtUnixMs: positive(), allowedTools: z.array(z.string()).required(),
 })
-const Budget = z.object({
+const FiniteBudget = z.object({
   schemaVersion: z.const('dsh-execution-budget-v1').required(), executionId: z.string().required(),
   stateDirectory: z.string().required(), endpoint: z.string().required(), model: z.string().required(),
   reasoningEffort: z.const('high').required(),
   maxAttempts: positive(), maxOutputTokens: positive(), maxBodyBytes: positive(), maxTotalBodyBytes: positive(),
 })
-const Registration = z.object({ kind: z.const('task').required(), taskId: z.string().required(),
+const FiniteRegistration = z.object({ kind: z.const('task').required(), taskId: z.string().required(),
   policySha256: z.string().required(), identitySha256: z.string().required(), maxAttempts: positive(),
   maxOutputTokensPerRequest: positive(), expiresAtUnixMs: positive() })
+const UnlimitedTask = z.object({
+  schemaVersion: z.const('dsh-task-policy-v1').required(), taskId: z.string().required(),
+  identitySha256: z.string().required(), budget: Reference.required(),
+  budgetMode: z.const('unlimited').required(), maxAttempts: z.const(null),
+  maxOutputTokensPerRequest: positive(), expiresAtUnixMs: positive(), allowedTools: z.array(z.string()).required(),
+})
+const UnlimitedBudget = z.object({
+  schemaVersion: z.const('dsh-execution-budget-v1').required(), executionId: z.string().required(),
+  stateDirectory: z.string().required(), endpoint: z.string().required(), model: z.string().required(),
+  reasoningEffort: z.const('high').required(), budgetMode: z.const('unlimited').required(),
+  maxAttempts: z.const(null), maxOutputTokens: z.const(null),
+  maxBodyBytes: z.const(null), maxTotalBodyBytes: z.const(null),
+  lineage: z.object({ budget: Reference.required(), journal: Reference.required() }).required(),
+})
+const UnlimitedRegistration = z.object({ kind: z.const('task').required(), taskId: z.string().required(),
+  policySha256: z.string().required(), identitySha256: z.string().required(),
+  budgetMode: z.const('unlimited').required(), maxAttempts: z.const(null),
+  maxOutputTokensPerRequest: positive(), expiresAtUnixMs: positive() })
+const Task = z.union([FiniteTask, UnlimitedTask])
+const Budget = z.union([FiniteBudget, UnlimitedBudget])
+const Registration = z.union([FiniteRegistration, UnlimitedRegistration])
+function unlimited(value: object): boolean { return 'budgetMode' in value && value.budgetMode === 'unlimited' }
+function exact(value: unknown, parsed: object): void {
+  if (!value || typeof value !== 'object'
+        || Object.keys(value).sort().join(',') !== Object.keys(parsed).sort().join(',')) fail('unexpected policy fields')
+}
 const Reservation = z.object({ attempt: positive(), kind: z.const('reserve').required(), taskId: z.string().required(),
   sessionId: z.string().required(),
   outputTokens: positive(), bodyBytes: positive(), bodySha256: z.string().required(), reservedAtUnixMs: positive() })
@@ -34,7 +60,38 @@ const Observation = z.object({ kind: z.const('observed').required(), attempt: po
 })
 const Entry = z.union([Registration, Reservation, Observation])
 type Entry = ReturnType<typeof Entry>
-type Budget = ReturnType<typeof Budget>
+type ExecutionIdentity = {
+  schemaVersion: 'dsh-execution-budget-v1'
+  executionId: string
+  stateDirectory: string
+  endpoint: string
+  model: string
+  reasoningEffort: 'high'
+}
+type FiniteExecutionBudget = ExecutionIdentity & {
+  maxAttempts: number
+  maxOutputTokens: number
+  maxBodyBytes: number
+  maxTotalBodyBytes: number
+}
+type UnlimitedExecutionBudget = ExecutionIdentity & {
+  budgetMode: 'unlimited'
+  maxAttempts: null
+  maxOutputTokens: null
+  maxBodyBytes: null
+  maxTotalBodyBytes: null
+  lineage: { budget: TaskPolicyReference; journal: TaskPolicyReference }
+}
+type Budget = FiniteExecutionBudget | UnlimitedExecutionBudget
+type TaskPolicy = {
+  schemaVersion: 'dsh-task-policy-v1'
+  taskId: string
+  identitySha256: string
+  budget: TaskPolicyReference
+  maxOutputTokensPerRequest: number
+  expiresAtUnixMs: number
+  allowedTools: string[]
+} & ({ maxAttempts: number } | { budgetMode: 'unlimited'; maxAttempts: null })
 
 /** A permanent refusal to send under the selected durable Task policy. */
 export class TaskPolicyError extends HarnessError {
@@ -58,15 +115,42 @@ function readFixed(reference: TaskPolicyReference): unknown {
   return JSON.parse(raw.toString('utf8'))
 }
 function readBudget(reference: TaskPolicyReference) {
-  const budget: Budget = z.resolve(readFixed(reference), Budget, {})[0] as Budget
+  const raw = readFixed(reference)
+  const budget: Budget = z.resolve(raw, Budget, {})[0] as Budget
+  exact(raw, budget)
   if (!budget.executionId || !budget.model || !isAbsolute(budget.stateDirectory)) fail('invalid execution identity or state path')
   const endpoint = new URL(budget.endpoint)
-  if (!['https:', 'http:'].includes(endpoint.protocol) || endpoint.username || endpoint.password || endpoint.hash || endpoint.search) fail('invalid endpoint')
+  if (!['https:', 'http:'].includes(endpoint.protocol) || endpoint.username || endpoint.password || endpoint.hash
+        || endpoint.search) fail('invalid endpoint')
+  if ('lineage' in budget) {
+    const priorRaw = readFixed(budget.lineage.budget)
+    const prior = z.resolve(priorRaw, FiniteBudget, {})[0] as FiniteExecutionBudget
+    exact(priorRaw, prior)
+    if (!isAbsolute(prior.stateDirectory) || !isAbsolute(budget.lineage.journal.file)
+      || resolve(budget.stateDirectory) === resolve(prior.stateDirectory)
+      || budget.executionId === prior.executionId || budget.endpoint !== prior.endpoint
+      || budget.model !== prior.model) fail('invalid finite lineage identity')
+    regular(budget.lineage.journal.file)
+    const bytes = readFileSync(budget.lineage.journal.file)
+    if (!/^[a-f0-9]{64}$/.test(budget.lineage.journal.sha256)
+        || hash(bytes) !== budget.lineage.journal.sha256) fail('lineage journal changed')
+    const priorJournal = join(prior.stateDirectory, 'reservations.jsonl')
+    regular(priorJournal)
+    if (hash(readFileSync(priorJournal)) !== budget.lineage.journal.sha256) fail('lineage live journal changed')
+    if (readdirSync(prior.stateDirectory).join(',') !== 'reservations.jsonl') fail('lineage state inventory changed')
+    // A live or interrupted predecessor must be reconciled by its trusted owner.
+    if (existsSync(resolve(prior.stateDirectory) + '.lock')) fail('lineage has an active or stale lock')
+    const previous = history(budget.lineage.journal.file, budget.lineage.budget, prior, bytes.toString('utf8'))
+    if (previous.some(row => row.kind === 'reserve' && !previous.some(observation => observation.kind === 'observed' && observation.attempt === row.attempt))) fail('lineage has unobserved reservations')
+  }
   return budget
 }
 function readTask(reference: TaskPolicyReference) {
-  const task: ReturnType<typeof Task> = z.resolve(readFixed(reference), Task, {})[0] as ReturnType<typeof Task>
-  if (!task.taskId || !/^[a-f0-9]{64}$/.test(task.identitySha256) || new Set(task.allowedTools).size !== task.allowedTools.length) fail('invalid Task identity or tools')
+  const raw = readFixed(reference)
+  const task: TaskPolicy = z.resolve(raw, Task, {})[0] as TaskPolicy
+  exact(raw, task)
+  if (!task.taskId || !/^[a-f0-9]{64}$/.test(task.identitySha256)
+        || new Set(task.allowedTools).size !== task.allowedTools.length) fail('invalid Task identity or tools')
   return task
 }
 function syncDirectory(path: string): void {
@@ -80,9 +164,9 @@ function append(path: string, entry: Entry): void {
   const fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW)
   try { writeFileSync(fd, JSON.stringify(entry) + '\n'); fsyncSync(fd) } finally { closeSync(fd) }
 }
-function history(path: string, reference: TaskPolicyReference, budget: Budget): Entry[] {
+function history(path: string, reference: TaskPolicyReference, budget: Budget, captured?: string): Entry[] {
   regular(path)
-  const raw = readFileSync(path, 'utf8'), start = header(reference)
+  const raw = captured ?? readFileSync(path, 'utf8'), start = header(reference)
   if (!raw.startsWith(start) || !raw.endsWith('\n')) fail('missing, changed or partial reservation history')
   const text = raw.slice(start.length)
   const rows: Entry[] = []
@@ -92,23 +176,30 @@ function history(path: string, reference: TaskPolicyReference, budget: Budget): 
     if (JSON.stringify(value) !== line || !value || typeof value !== 'object'
       || Object.keys(value).sort().join(',') !== Object.keys(entry).sort().join(',')) fail('corrupt reservation entry')
     if (entry.kind === 'task') {
-      if (!entry.taskId || !/^[a-f0-9]{64}$/.test(entry.policySha256) || !/^[a-f0-9]{64}$/.test(entry.identitySha256)
+      if (unlimited(entry) !== unlimited(budget) || !entry.taskId || !/^[a-f0-9]{64}$/.test(entry.policySha256)
+        || !/^[a-f0-9]{64}$/.test(entry.identitySha256)
         || rows.some(row => row.kind === 'task' && row.taskId === entry.taskId)) fail('duplicate or changed Task registration')
     } else if (entry.kind === 'reserve') {
       const owner = rows.find(row => row.kind === 'task' && row.taskId === entry.taskId)
       const attempts = rows.filter(row => row.kind === 'reserve')
       const own = attempts.filter(row => row.taskId === entry.taskId)
-      if (entry.attempt !== attempts.length + 1 || !owner || owner.kind !== 'task' || !entry.sessionId || !/^[a-f0-9]{64}$/.test(entry.bodySha256)
+      if (entry.attempt !== attempts.length + 1 || !owner || owner.kind !== 'task' || !entry.sessionId
+        || !/^[a-f0-9]{64}$/.test(entry.bodySha256)
         || entry.outputTokens > owner.maxOutputTokensPerRequest || entry.reservedAtUnixMs >= owner.expiresAtUnixMs
-        || entry.bodyBytes > budget.maxBodyBytes
-        || own.length >= owner.maxAttempts || attempts.length >= budget.maxAttempts
+        || unlimited(owner) !== unlimited(budget)
+        || (budget.maxBodyBytes !== null && entry.bodyBytes > budget.maxBodyBytes)
+        || (owner.maxAttempts !== null && own.length >= owner.maxAttempts)
+        || (budget.maxAttempts !== null && attempts.length >= budget.maxAttempts)
         || own.some(row => row.sessionId !== entry.sessionId)
-        || attempts.reduce((sum, row) => sum + row.outputTokens, 0) + entry.outputTokens > budget.maxOutputTokens
-        || attempts.reduce((sum, row) => sum + row.bodyBytes, 0) + entry.bodyBytes > budget.maxTotalBodyBytes
+        || (budget.maxOutputTokens !== null
+          && attempts.reduce((sum, row) => sum + row.outputTokens, 0) + entry.outputTokens > budget.maxOutputTokens)
+        || (budget.maxTotalBodyBytes !== null
+          && attempts.reduce((sum, row) => sum + row.bodyBytes, 0) + entry.bodyBytes > budget.maxTotalBodyBytes)
         || attempts.some(row => row.reservedAtUnixMs > entry.reservedAtUnixMs)) fail('corrupt reservation totals or identity')
     } else {
       if (Object.keys(entry.usage).sort().join(',') !== 'cacheReadTokens,cacheWriteTokens,inputTokens,outputTokens'
-        || Object.values(entry.usage).some(value => value !== null && (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0))) fail('missing or invalid usage counters')
+        || Object.values(entry.usage).some(value => value !== null && (typeof value !== 'number' || !Number.isSafeInteger(value)
+        || value < 0))) fail('missing or invalid usage counters')
       const known = Object.values(entry.usage).filter(value => value !== null).length
       const completeness = known === 0 ? 'unknown' : known === 4 && entry.streamStopped && entry.finalOutputUsage ? 'complete' : 'partial'
       if (entry.usageCompleteness !== completeness || Reflect.get(value, 'cost') !== null) fail('usage completeness changed')
@@ -152,6 +243,7 @@ export function initializeTaskBudget(reference: TaskPolicyReference): void {
     const fd = openSync(join(budget.stateDirectory, 'reservations.jsonl'), constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600)
     try { writeFileSync(fd, header(reference)); fsyncSync(fd) } finally { closeSync(fd) }
     syncDirectory(budget.stateDirectory)
+    syncDirectory(resolve(budget.stateDirectory, '..'))
   })
 }
 
@@ -162,16 +254,18 @@ export function initializeTaskBudget(reference: TaskPolicyReference): void {
 export function registerTaskPolicy(reference: TaskPolicyReference): void {
   owned(() => {
     const task = readTask(reference), budget = readBudget(task.budget)
+    if (unlimited(task) !== unlimited(budget)) fail('Task and execution budget modes differ')
     journal(task.budget, budget, (path, rows) => {
       const entry = { kind: 'task' as const, taskId: task.taskId, policySha256: reference.sha256,
-        identitySha256: task.identitySha256, maxAttempts: task.maxAttempts,
+        identitySha256: task.identitySha256, ...('budgetMode' in task
+          ? { budgetMode: task.budgetMode, maxAttempts: task.maxAttempts } : { maxAttempts: task.maxAttempts }),
         maxOutputTokensPerRequest: task.maxOutputTokensPerRequest, expiresAtUnixMs: task.expiresAtUnixMs }
       const previous = rows.find(row => row.kind === 'task' && row.taskId === task.taskId)
       if (previous) {
         if (JSON.stringify(previous) !== JSON.stringify(entry)) fail('Task identity changed')
         return
       }
-      if (rows.filter(row => row.kind === 'task').length >= budget.maxAttempts) fail('too many Task registrations')
+      if (budget.maxAttempts !== null && rows.filter(row => row.kind === 'task').length >= budget.maxAttempts) fail('too many Task registrations')
       append(path, entry)
     })
   })
@@ -192,26 +286,34 @@ export function reserveTaskAttempt(
     const task = readTask(reference), budget = readBudget(task.budget), now = Date.now()
     if (endpoint !== budget.endpoint || !sessionId || now >= task.expiresAtUnixMs) fail('endpoint, Session or expiry rejected')
     const body: unknown = JSON.parse(payload)
-    if (JSON.stringify(body) !== payload || !body || typeof body !== 'object' || Array.isArray(body)) fail('noncanonical serialized request')
+    if (JSON.stringify(body) !== payload || !body || typeof body !== 'object'
+        || Array.isArray(body)) fail('noncanonical serialized request')
     if (!('model' in body) || body.model !== budget.model || !('max_tokens' in body) || typeof body.max_tokens !== 'number'
-      || !Number.isSafeInteger(body.max_tokens) || body.max_tokens <= 0 || body.max_tokens > task.maxOutputTokensPerRequest) fail('model or output limit drift')
+      || !Number.isSafeInteger(body.max_tokens) || body.max_tokens <= 0
+        || body.max_tokens > task.maxOutputTokensPerRequest) fail('model or output limit drift')
     const outputTokens = body.max_tokens
     const thinking = 'thinking' in body ? body.thinking : undefined, output = 'output_config' in body ? body.output_config : undefined
     if (!thinking || typeof thinking !== 'object' || !('type' in thinking) || thinking.type !== 'enabled'
-      || !output || typeof output !== 'object' || !('effort' in output) || output.effort !== budget.reasoningEffort) fail('reasoning effort drift')
+      || !output || typeof output !== 'object' || !('effort' in output)
+        || output.effort !== budget.reasoningEffort) fail('reasoning effort drift')
     const tools = 'tools' in body ? body.tools : []
-    if (!Array.isArray(tools) || tools.some((tool: unknown) => !tool || typeof tool !== 'object' || !('name' in tool) || typeof tool.name !== 'string' || !task.allowedTools.includes(tool.name))) fail('tool inventory drift')
+    if (!Array.isArray(tools) || tools.some((tool: unknown) => !tool || typeof tool !== 'object' || !('name' in tool)
+        || typeof tool.name !== 'string' || !task.allowedTools.includes(tool.name))) fail('tool inventory drift')
     const bytes = Buffer.byteLength(payload, 'utf8')
-    if (bytes > budget.maxBodyBytes) fail('per-request body byte limit exceeded')
+    if (budget.maxBodyBytes !== null && bytes > budget.maxBodyBytes) fail('per-request body byte limit exceeded')
     return journal(task.budget, budget, (path, rows) => {
       const registered = rows.find(row => row.kind === 'task' && row.taskId === task.taskId)
-      if (!registered || registered.kind !== 'task' || registered.policySha256 !== reference.sha256) fail('Task not registered by controller')
+      if (!registered || registered.kind !== 'task'
+        || registered.policySha256 !== reference.sha256) fail('Task not registered by controller')
       const attempts = rows.filter(row => row.kind === 'reserve'), own = attempts.filter(row => row.taskId === task.taskId)
       if (own.some(row => row.sessionId !== sessionId)) fail('unknown replacement Session')
       if (attempts.some(row => row.reservedAtUnixMs > now)) fail('clock moved backwards')
-      if (attempts.length >= budget.maxAttempts || own.length >= task.maxAttempts
-        || attempts.reduce((sum, row) => sum + row.outputTokens, 0) + outputTokens > budget.maxOutputTokens
-        || attempts.reduce((sum, row) => sum + row.bodyBytes, 0) + bytes > budget.maxTotalBodyBytes) fail('execution budget exhausted')
+      if ((budget.maxAttempts !== null && attempts.length >= budget.maxAttempts)
+        || (task.maxAttempts !== null && own.length >= task.maxAttempts)
+        || (budget.maxOutputTokens !== null
+          && attempts.reduce((sum, row) => sum + row.outputTokens, 0) + outputTokens > budget.maxOutputTokens)
+        || (budget.maxTotalBodyBytes !== null
+          && attempts.reduce((sum, row) => sum + row.bodyBytes, 0) + bytes > budget.maxTotalBodyBytes)) fail('execution budget exhausted')
       append(path, { kind: 'reserve', attempt: attempts.length + 1, taskId: task.taskId, sessionId, outputTokens,
         bodyBytes: bytes, bodySha256: hash(payload), reservedAtUnixMs: now })
       return attempts.length + 1
